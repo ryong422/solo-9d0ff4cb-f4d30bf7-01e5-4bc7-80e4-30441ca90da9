@@ -15,9 +15,22 @@
   11. /docs 可打开
   12. 排空等待超时 -> 202，在途数准确
   13. 上游挂起 -> 网关请求超时 504，不虚报成功、在途归零
+  14. 多并发在途请求排空
+  15. 未知节点 404
+  16. 大文件下载：identity/gzip 的 200/206 正文与头部一致
+  17. If-Range 断点续传：续传片段可拼回整包，过期校验器退回整包
+  18. Range / If-Range / Accept-Encoding 请求头透传
+  19. 节点切换遇不同版本：不拼接旧片段，必要时整包重取
+  20. 边收边发：首字节远早于下载结束
+  21. 在途下载流期间排空：等流结束才 drained=true
+  22. 客户端取消下载：在途归零、不误报成功、排空可完成
+  23. 上游下载中断：客户端拿不到完整包、节点降级、在途归零
+  24. 查询串 / 百分号路径 / 416 / HEAD 透传语义
 """
 from __future__ import annotations
 
+import gzip
+import http.client as http_client
 import json
 import os
 import signal
@@ -50,14 +63,36 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  [FAIL] {name} {detail}")
 
 
-def http(method: str, url: str, timeout: float = 20.0, data: bytes | None = None):
-    """返回 (status, headers, body_text)。4xx/5xx 不抛异常。"""
-    req = urllib.request.Request(url, method=method, data=data)
+def http(method: str, url: str, timeout: float = 20.0, data: bytes | None = None,
+         headers: dict | None = None):
+    """返回 (status, headers, body_bytes)。4xx/5xx 不抛异常。"""
+    req = urllib.request.Request(url, method=method, data=data, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, dict(resp.headers), resp.read().decode()
+            return resp.status, _CIMultiDict(resp.headers), resp.read()
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read().decode()
+        return e.code, _CIMultiDict(e.headers), e.read()
+
+
+class _CIMultiDict(dict):
+    """大小写不敏感的响应头。"""
+
+    def __init__(self, headers):
+        super().__init__()
+        for key, value in headers.items():
+            super().__setitem__(key.lower(), value)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key.lower(), value)
+
+    def __getitem__(self, key):
+        return super().__getitem__(key.lower())
+
+    def get(self, key, default=None):
+        return super().get(key.lower(), default)
+
+    def __contains__(self, key):
+        return super().__contains__(key.lower())
 
 
 def jget(url: str, timeout: float = 20.0):
@@ -291,7 +326,7 @@ def main() -> int:
         # 11. /docs 可打开
         print("== 11. /docs 与 openapi.json ==")
         status, _, body = http("GET", f"http://127.0.0.1:{GW_PORT}/docs")
-        check("/docs 返回 200", status == 200 and "swagger" in body.lower())
+        check("/docs 返回 200", status == 200 and b"swagger" in body.lower())
         status, body = jget(f"http://127.0.0.1:{GW_PORT}/openapi.json")
         paths = body["paths"]
         check("openapi 含管理与转发接口",
@@ -414,6 +449,374 @@ def main() -> int:
         check("排空未知节点返回 404", status == 404, body)
         status, _, body = http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/ghost/resume")
         check("恢复未知节点返回 404", status == 404, body)
+
+        # 下载相关场景需要两节点都恢复接流
+        for name in ("node1", "node2"):
+            http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/{name}/resume")
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if all(n["eligible"] for n in json.loads(
+                http("GET", f"http://127.0.0.1:{GW_PORT}/admin/status")[2]
+            )["nodes"]):
+                break
+            time.sleep(0.2)
+        time.sleep(0.5)
+
+        dl_url = f"http://127.0.0.1:{GW_PORT}/proxy/download"
+
+        # 16. 大文件下载：identity / gzip 的 200 与 206 头部-正文一致
+        print("== 16. 大文件下载 identity/gzip 一致性 ==")
+        status, h, body_identity = http(
+            "GET", dl_url, timeout=30, headers={"Accept-Encoding": "identity"}
+        )
+        check("identity 200", status == 200 and len(body_identity) > 65536,
+              f"status={status} len={len(body_identity)}")
+        check("identity 无 Content-Encoding",
+              h.get("content-encoding") is None, str(dict(h)))
+        check("identity Content-Length 与正文一致",
+              h.get("content-length") == str(len(body_identity)), str(h.get("content-length")))
+        etag_identity = h.get("etag")
+        check("identity 提供强 ETag",
+              bool(etag_identity) and etag_identity.startswith('"') and not etag_identity.startswith("W/"),
+              str(etag_identity))
+
+        status, h, body_gzip = http(
+            "GET", dl_url, timeout=30, headers={"Accept-Encoding": "gzip"}
+        )
+        check("gzip 200 且带 Content-Encoding: gzip",
+              status == 200 and h.get("content-encoding") == "gzip",
+              f"status={status} ce={h.get('content-encoding')}")
+        check("gzip Content-Length 与压缩正文一致",
+              h.get("content-length") == str(len(body_gzip)), str(h.get("content-length")))
+        check("gzip 正文可解压且等于 identity 原对象",
+              gzip.decompress(body_gzip) == body_identity,
+              f"gz={len(body_gzip)} raw={len(body_identity)}")
+        etag_gzip = h.get("etag")
+        check("gzip 与 identity 的 ETag 不同（按表示区分）",
+              etag_gzip != etag_identity, f"{etag_gzip} vs {etag_identity}")
+
+        status, h, first = http(
+            "GET", dl_url, timeout=30,
+            headers={"Accept-Encoding": "gzip", "Range": "bytes=0-999"},
+        )
+        check("gzip 206 状态与 Content-Range 正确",
+              status == 206
+              and h.get("content-range") == f"bytes 0-999/{len(body_gzip)}",
+              f"status={status} cr={h.get('content-range')}")
+        check("gzip 206 仍声明 Content-Encoding: gzip",
+              h.get("content-encoding") == "gzip", str(h))
+        check("gzip 206 正文是该表示的原始前缀",
+              first == body_gzip[:1000], f"len={len(first)}")
+        check("gzip 206 的强 ETag 与 200 一致",
+              h.get("etag") == etag_gzip, f"{h.get('etag')} vs {etag_gzip}")
+
+        # 17. If-Range 断点续传
+        print("== 17. If-Range 断点续传 ==")
+        status, h, rest = http(
+            "GET", dl_url, timeout=30,
+            headers={
+                "Accept-Encoding": "gzip",
+                "Range": "bytes=1000-",
+                "If-Range": etag_gzip,
+            },
+        )
+        check("续传返回 206", status == 206 and h.get("content-range") ==
+              f"bytes 1000-{len(body_gzip) - 1}/{len(body_gzip)}",
+              f"status={status} cr={h.get('content-range')}")
+        check("两段拼接后与整包逐字节一致", first + rest == body_gzip,
+              f"{len(first)}+{len(rest)} vs {len(body_gzip)}")
+        check("续传响应携带相同的强 ETag 与编码",
+              h.get("etag") == etag_gzip and h.get("content-encoding") == "gzip", str(h))
+
+        status, h, full = http(
+            "GET", dl_url, timeout=30,
+            headers={
+                "Accept-Encoding": "gzip",
+                "Range": "bytes=0-999",
+                "If-Range": '"stale-validator"',
+            },
+        )
+        check("过期 If-Range 退回整包 200", status == 200, f"status={status}")
+        check("整包无 Content-Range 且正文完整", h.get("content-range") is None
+              and full == body_gzip, f"cr={h.get('content-range')} len={len(full)}")
+
+        # identity 的续传同样一致
+        status, h, id_first = http(
+            "GET", dl_url, timeout=30,
+            headers={"Accept-Encoding": "identity", "Range": "bytes=0-499"},
+        )
+        status2, h2, id_rest = http(
+            "GET", dl_url, timeout=30,
+            headers={
+                "Accept-Encoding": "identity",
+                "Range": "bytes=500-",
+                "If-Range": etag_identity,
+            },
+        )
+        check("identity 分段拼接与整包一致",
+              status == 206 and status2 == 206 and id_first + id_rest == body_identity,
+              f"{status}/{status2} {len(id_first)}+{len(id_rest)}")
+
+        # 18. 请求头透传
+        print("== 18. Range/If-Range/Accept-Encoding 透传 ==")
+        status, _, body = http(
+            "GET", f"http://127.0.0.1:{GW_PORT}/proxy/echo", timeout=10,
+            headers={
+                "Accept-Encoding": "gzip",
+                "Range": "bytes=3-7",
+                "If-Range": etag_gzip,
+                "X-Trace-Id": "trace-123",
+            },
+        )
+        fwd = json.loads(body)["headers"]
+        check("Range 透传到上游", fwd.get("range") == "bytes=3-7", str(fwd))
+        check("If-Range 透传到上游", fwd.get("if-range") == etag_gzip, str(fwd))
+        check("Accept-Encoding 透传到上游", fwd.get("accept-encoding") == "gzip", str(fwd))
+        check("普通端到端头透传", fwd.get("x-trace-id") == "trace-123", str(fwd))
+
+        status, _, body = http(
+            "GET", f"http://127.0.0.1:{GW_PORT}/proxy/echo", timeout=10
+        )
+        fwd = json.loads(body)["headers"]
+        check("客户端未声明编码时不偷发 gzip 协商",
+              fwd.get("accept-encoding") == "identity", str(fwd))
+
+        # 19. 节点切换遇不同版本：按条件返回整包，绝不拼接旧片段
+        print("== 19. 节点切换遇不同版本 ==")
+        status, _, _ = http(
+            "POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node1/drain?timeout=5"
+        )
+        assert status == 200
+        # 把当前唯一可接流的 node2 换成 v2：内容与 ETag 都变
+        status, _, body = http("POST", f"http://127.0.0.1:{U2_PORT}/control/version?version=v2")
+        assert status == 200, body
+
+        status, h, switched = http(
+            "GET", dl_url, timeout=30,
+            headers={
+                "Accept-Encoding": "gzip",
+                "Range": "bytes=1000-",
+                "If-Range": etag_gzip,  # 客户端仍持有 v1 的强 ETag
+            },
+        )
+        check("旧 ETag 续传遇到新版本时返回整包 200",
+              status == 200 and h.get("content-range") is None,
+              f"status={status} cr={h.get('content-range')}")
+        check("返回的是新版本 ETag（不是旧片段）",
+              h.get("etag") not in (None, etag_gzip), str(h.get("etag")))
+        check("整包正文可完整解压（未与旧片段拼接）",
+              len(gzip.decompress(switched)) > 0
+              and gzip.decompress(switched) != body_identity,
+              f"len={len(switched)}")
+
+        # 让上游故意忽略 If-Range，返回“旧条件 + 新版本”的 206：
+        # 网关必须识别 ETag 不一致并改取整包，而不是把该片段交给客户端。
+        status, _, body = http("POST", f"http://127.0.0.1:{U2_PORT}/control/if_range?enforce=false")
+        assert status == 200, body
+        status, h, forced = http(
+            "GET", dl_url, timeout=30,
+            headers={
+                "Accept-Encoding": "gzip",
+                "Range": "bytes=1000-",
+                "If-Range": etag_gzip,
+            },
+        )
+        # 再取一次 v2 的整包作为期望值
+        status_v2, h_v2, expected_v2 = http(
+            "GET", dl_url, timeout=30, headers={"Accept-Encoding": "gzip"}
+        )
+        check("上游违规返回错版本 206 时网关改取整包",
+              status == 200 and h.get("content-range") is None,
+              f"status={status} cr={h.get('content-range')} node={h.get('x-upstream-node')}")
+        check("整包内容与 v2 对象逐字节一致",
+              forced == expected_v2 and h.get("etag") == h_v2.get("etag"),
+              f"len={len(forced)} vs {len(expected_v2)}")
+        http("POST", f"http://127.0.0.1:{U2_PORT}/control/if_range?enforce=true")
+        http("POST", f"http://127.0.0.1:{U2_PORT}/control/version?version=v1")
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node1/resume")
+        deadline = time.time() + 8
+        while time.time() < deadline and not node_status("node1")["eligible"]:
+            time.sleep(0.2)
+
+        # 20. 边收边发：首字节远早于下载结束
+        print("== 20. 下载边收边发 ==")
+        t0 = time.time()
+        conn = http_client.HTTPConnection("127.0.0.1", GW_PORT, timeout=30)
+        conn.request("GET", "/proxy/download?delay=0.1&chunk=8192",
+                     headers={"Accept-Encoding": "identity"})
+        resp = conn.getresponse()
+        head = resp.read(4096)
+        t_first = time.time() - t0
+        tail = resp.read()
+        t_all = time.time() - t0
+        conn.close()
+        check("首字节在约 1s 内到达（未整包缓冲）", t_first < 1.2, f"{t_first:.2f}s")
+        check("完整下载明显晚于首字节（流式发送）",
+              t_all > t_first + 1.5 and t_all > 2.0, f"first={t_first:.2f}s all={t_all:.2f}s")
+        check("边收边发内容完整",
+              len(head) + len(tail) == len(body_identity),
+              f"{len(head)}+{len(tail)} vs {len(body_identity)}")
+
+        # 21. 在途下载流 + 排空交错：排空等待流真正结束
+        print("== 21. 在途下载期间排空 ==")
+        status, _, _ = http(
+            "POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node2/drain?timeout=5"
+        )
+        assert status == 200
+        stream_result = {}
+
+        def slow_download():
+            try:
+                c2 = http_client.HTTPConnection("127.0.0.1", GW_PORT, timeout=40)
+                c2.request("GET", "/proxy/download?delay=0.08&chunk=8192",
+                           headers={"Accept-Encoding": "identity"})
+                r2 = c2.getresponse()
+                data = r2.read()
+                stream_result["status"] = r2.status
+                stream_result["len"] = len(data)
+                stream_result["body"] = data
+                c2.close()
+            except Exception as exc:  # noqa: BLE001 - 自测记录异常即可
+                stream_result["error"] = repr(exc)
+
+        th = threading.Thread(target=slow_download)
+        th.start()
+        deadline = time.time() + 6
+        while time.time() < deadline and node_status("node1")["inflight"] == 0:
+            time.sleep(0.05)
+        check("下载流已进入 node1 且 inflight=1",
+              node_status("node1")["inflight"] == 1, str(node_status("node1")))
+        t0 = time.time()
+        status, _, body = http(
+            "POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node1/drain?timeout=30"
+        )
+        drain_elapsed = time.time() - t0
+        b = json.loads(body)
+        th.join(timeout=40)
+        check("排空阻塞到下载流结束", drain_elapsed > 1.2 and b.get("drained") is True,
+              f"elapsed={drain_elapsed:.2f}s body={body}")
+        check("在途下载取回完整 200 与完整正文",
+              stream_result.get("status") == 200
+              and stream_result.get("len") == len(body_identity)
+              and stream_result.get("body") == body_identity,
+              str({k: v for k, v in stream_result.items() if k != "body"}))
+        check("排空后该节点在途归零", node_status("node1")["inflight"] == 0)
+
+        # 22. 客户端取消下载：在途归零，不误报成功，排空可立即完成
+        print("== 22. 客户端取消下载 ==")
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node2/resume")
+        deadline = time.time() + 8
+        while time.time() < deadline and not node_status("node2")["eligible"]:
+            time.sleep(0.2)
+        time.sleep(0.3)
+        # node1 保持排空，确保流量落在 node2
+        aborted_before = node_status("node2")["aborted_count"]
+        c3 = http_client.HTTPConnection("127.0.0.1", GW_PORT, timeout=20)
+        c3.request("GET", "/proxy/download?delay=0.1&chunk=16384",
+                   headers={"Accept-Encoding": "identity"})
+        r3 = c3.getresponse()
+        r3.read(2048)
+        # 在流仍在进行时发起排空，再取消客户端：排空必须被唤醒而不是永远等待
+        drain_result = {}
+
+        def cancel_then_drain():
+            t0 = time.time()
+            s_drain, _, body_drain = http(
+                "POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node2/drain?timeout=10"
+            )
+            drain_result["status"] = s_drain
+            drain_result["body"] = json.loads(body_drain)
+            drain_result["elapsed"] = time.time() - t0
+
+        th_drain = threading.Thread(target=cancel_then_drain)
+        th_drain.start()
+        time.sleep(0.4)  # 让排空先登记并确认在途
+        inflight_seen = node_status("node2")["inflight"]
+        c3.close()  # 客户端中途断开
+        th_drain.join(timeout=15)
+        st2 = node_status("node2")
+        check("取消时排空确实在等待在途流", inflight_seen >= 1 and drain_result.get("status") == 200,
+              f"inflight_seen={inflight_seen} drain={drain_result}")
+        check("取消唤醒排空，在途计数归零", st2["inflight"] == 0, str(st2))
+        check("取消记为 aborted 而不是成功",
+              st2["aborted_count"] == aborted_before + 1, str(st2))
+        check("取消后排空不会遗留在途",
+              drain_result.get("body", {}).get("drained") is True
+              and drain_result.get("elapsed", 99) < 5.0,
+              str(drain_result))
+
+        # 23. 上游下载中断：不完整包、节点降级、在途归零
+        print("== 23. 上游下载中断 ==")
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node1/resume")
+        deadline = time.time() + 8
+        while time.time() < deadline and not node_status("node1")["eligible"]:
+            time.sleep(0.2)
+        time.sleep(0.3)
+        fail_before = node_status("node1")["failure_count"]
+        received = 0
+        incomplete = False
+        try:
+            c4 = http_client.HTTPConnection("127.0.0.1", GW_PORT, timeout=20)
+            c4.request(
+                "GET", "/proxy/download?delay=0&chunk=16384&fail_after=50000",
+                headers={"Accept-Encoding": "identity"},
+            )
+            r4 = c4.getresponse()
+            while True:
+                chunk = r4.read(8192)
+                if not chunk:
+                    break
+                received += len(chunk)
+            c4.close()
+            # 有 Content-Length 却提前 EOF，多数客户端会抛错；若没抛则长度不足
+            incomplete = received < len(body_identity)
+        except Exception:
+            incomplete = True
+        deadline = time.time() + 8
+        while time.time() < deadline and node_status("node1")["inflight"] != 0:
+            time.sleep(0.1)
+        st1 = node_status("node1")
+        check("客户端不会误以为拿到完整文件", incomplete and received < len(body_identity),
+              f"received={received}")
+        check("上游中断后在途计数归零", st1["inflight"] == 0, str(st1))
+        check("上游中断记为失败并降级节点",
+              st1["failure_count"] == fail_before + 1 and st1["healthy"] is False,
+              str(st1))
+        # 清理：恢复健康与接流状态
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node1/resume")
+        http("POST", f"http://127.0.0.1:{GW_PORT}/admin/nodes/node2/resume")
+
+        # 24. 查询串/百分号路径、416 透传、非 GET 拒绝
+        print("== 24. 路径与状态码透传 ==")
+        status, _, body = http(
+            "GET", f"http://127.0.0.1:{GW_PORT}/proxy/echo?a=1&a=2&b=%E4%B8%AD", timeout=10
+        )
+        echo = json.loads(body)
+        check("查询串完整透传",
+              echo["query_params"] == {"a": "2", "b": "中"}, str(echo["query_params"]))
+        status, _, body = http(
+            "GET", f"http://127.0.0.1:{GW_PORT}/proxy/echo-path/x%20y%2Fz?q=%E4%B8%AD",
+            timeout=10,
+        )
+        check("百分号编码路径透传", status == 200, f"status={status}")
+        if status == 200:
+            echo_path = json.loads(body)
+            check("上游收到的子路径解码正确",
+                  echo_path.get("rest") == "x y/z", str(echo_path))
+            check("上游原始请求目标保留百分号编码",
+                  echo_path.get("raw_path") == "/echo-path/x%20y%2Fz"
+                  and echo_path.get("query") == "q=%E4%B8%AD",
+                  str(echo_path))
+        status, h, body = http(
+            "GET", dl_url, timeout=15,
+            headers={"Accept-Encoding": "identity",
+                     "Range": f"bytes={len(body_identity) + 10}-"},
+        )
+        check("416 与 Content-Range: bytes */total 如实透传",
+              status == 416 and h.get("content-range") == f"bytes */{len(body_identity)}",
+              f"status={status} cr={h.get('content-range')}")
+        status, _, _ = http("HEAD", dl_url, timeout=10)
+        check("HEAD 转发路径仍返回 405", status == 405, f"status={status}")
 
         print(f"\n==== 结果: {passed} passed, {failed} failed ====")
         return 1 if failed else 0

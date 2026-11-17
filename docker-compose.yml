@@ -4,6 +4,8 @@ services:
       context: ./upstream
     environment:
       NODE_ID: node1
+      RESOURCE_VERSION: v1
+      RESOURCE_SIZE: "262144"
     ports:
       - "18081:8000"
     healthcheck:
@@ -17,6 +19,9 @@ services:
       context: ./upstream
     environment:
       NODE_ID: node2
+      # 与 node1 初始版本一致；演练节点切换时可单独改成 v2
+      RESOURCE_VERSION: v1
+      RESOURCE_SIZE: "262144"
     ports:
       - "18082:8000"
     healthcheck:
